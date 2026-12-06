@@ -11,6 +11,7 @@ let package = Package(
             name: "bt-mic-guard",
             path: "Sources",
             linkerSettings: [
+                .linkedFramework("AppKit"),
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("Foundation")
             ]

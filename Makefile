@@ -9,7 +9,7 @@ LOG_DIR := $(HOME)/Library/Logs
 
 build:
 	mkdir -p .build/release
-	swiftc -O Sources/main.swift -framework CoreAudio -framework Foundation -o .build/release/$(TARGET)
+	swiftc -O Sources/main.swift -framework AppKit -framework CoreAudio -framework Foundation -o .build/release/$(TARGET)
 
 install: build
 	mkdir -p $(BINDIR)

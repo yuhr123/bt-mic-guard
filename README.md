@@ -14,8 +14,9 @@
 
 ### 核心特性
 
-- **专为 macOS 设计**：基于原生 `CoreAudio` 与 `Foundation` 框架编写，无任何第三方依赖，无需安装 `switchaudio-osx` 等旧版工具。
-- **事件驱动、零轮询**：通过 `AudioObjectAddPropertyListenerBlock` 监听系统属性变化，平时静默挂起，几乎不占用 CPU 与内存资源。
+- **专为 macOS 设计**：基于原生 `CoreAudio`、`AppKit` 与 `Foundation` 框架编写，无任何第三方依赖，无需安装 `switchaudio-osx`、`noTunes` 等额外工具。
+- **事件驱动、零轮询**：通过 `AudioObjectAddPropertyListenerBlock` 与 `NSWorkspace` 监听系统事件，平时静默挂起，几乎不占用 CPU 与内存资源。
+- **阻止蓝牙连接自动拉起 Music.app**：默认在检测到新蓝牙音频设备连接后的 10 秒窗口内自动拦截并终止被系统误拉起的 Apple Music（不影响平时手动打开 Music），也支持切换为始终拦截（等效 `noTunes`）或关闭。
 - **精准白/黑名单机制**：仅拦截名称匹配指定关键词的设备（默认仅拦截 `DJI Mic Mini`），**不会影响其他普通蓝牙耳机的正常连接与输入/输出切换**。
 - **智能回退策略**：优先恢复到连接麦克风前正在使用的正常输出设备（例如你当前戴着的蓝牙耳机）；若该设备已断开，则自动回退到 Mac 内建扬声器，或通过 `--fallback` 指定的首选输出设备。
 - **支持开机自启**：内置 `launchd`（`LaunchAgent`）配置，安装后在后台无感运行。
@@ -98,6 +99,9 @@ OPTIONS:
   -b, --block <PATTERN>      阻止匹配该关键词的设备成为默认输出（不区分大小写，包含匹配）。
                              可多次传入以同时拦截多个设备（默认："DJI Mic Mini"）。
   -f, --fallback <PATTERN>   指定优先回退的输出设备名称关键词。
+      --block-music <MODE>   拦截 Music.app 自动启动策略：bluetooth（默认，仅蓝牙连接后短窗口内拦截）、
+                             always（始终拦截，同 noTunes）或 off（关闭）。
+      --music-window <SEC>   bluetooth 模式下的拦截窗口时长（秒，默认：10）。
   -l, --list                 列出当前所有音频设备及默认状态并退出。
       --once                 立即检查并修复一次输出设备后退出。
   -h, --help                 显示帮助信息。
