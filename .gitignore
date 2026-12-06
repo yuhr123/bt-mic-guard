@@ -2,3 +2,5 @@
 .DS_Store
 *.xcuserdata
 .swiftpm/
+.initmem/write.lock/
+.initmem/backups/
