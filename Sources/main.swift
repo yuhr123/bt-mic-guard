@@ -188,9 +188,10 @@ enum MusicBlockMode: Equatable {
 final class MusicGuard {
     private let musicBundleID = "com.apple.Music"
     private let mode: MusicBlockMode
-    private let lock = NSLock()
-    private var lastBluetoothConnectDate: Date?
-    private var lastTerminatedPID: pid_t = 0
+    private var policy = MusicWindowPolicy()
+    // Freeze the first decision: Music's own later I/O must not change it at didLaunch.
+    private var launchDecisions: [pid_t: String] = [:]
+    private var terminatedPIDs: Set<pid_t> = []
     private var observers: [NSObjectProtocol] = []
     private let log: (String) -> Void
 
@@ -201,76 +202,55 @@ final class MusicGuard {
 
     func start() {
         guard mode != .off else { return }
-
         let center = NSWorkspace.shared.notificationCenter
-        let names: [NSNotification.Name] = [
-            NSWorkspace.willLaunchApplicationNotification,
-            NSWorkspace.didLaunchApplicationNotification
-        ]
-        for name in names {
-            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
+        for name in [NSWorkspace.willLaunchApplicationNotification, NSWorkspace.didLaunchApplicationNotification] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
                 self?.handleAppLaunch(notification)
-            }
-            observers.append(token)
+            })
         }
+        observers.append(center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification,
+                                            object: nil, queue: .main) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == self?.musicBundleID else { return }
+            self?.launchDecisions.removeValue(forKey: app.processIdentifier)
+            self?.terminatedPIDs.remove(app.processIdentifier)
+        })
     }
 
-    func noteBluetoothConnected(deviceNames: [String]) {
+    func noteBluetoothActivity(reason: String, isIOResume: Bool = false) {
         guard case .bluetooth(let window) = mode else { return }
-        lock.lock()
-        lastBluetoothConnectDate = Date()
-        lock.unlock()
-
-        let namesDesc = deviceNames.isEmpty ? "unknown" : deviceNames.joined(separator: ", ")
-        log(String(format: "[devices] Bluetooth audio connected (%@) -> blocking Music.app for %.0fs", namesDesc, window))
+        let musicRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: musicBundleID).isEmpty
+        let armed = policy.record(time: ProcessInfo.processInfo.systemUptime, reason: reason,
+                                  isIOResume: isIOResume, musicRunning: musicRunning)
+        if armed {
+            log(String(format: "[bluetooth-state] %@ -> blocking new Music launches for %.0fs", reason, window))
+        } else {
+            log("[bluetooth-state] \(reason) -> diagnostic only (Music already running)")
+        }
     }
 
     private func handleAppLaunch(_ notification: Notification) {
         guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              app.bundleIdentifier == musicBundleID
-        else {
-            return
-        }
-
-        let shouldBlock: Bool
-        let reason: String
-
-        switch mode {
-        case .off:
-            return
-        case .always:
-            shouldBlock = true
-            reason = "always-block"
-        case .bluetooth(let window):
-            lock.lock()
-            let lastDate = lastBluetoothConnectDate
-            lock.unlock()
-
-            if let lastDate, Date().timeIntervalSince(lastDate) <= window {
-                shouldBlock = true
-                reason = String(format: "within %.1fs of Bluetooth connect", Date().timeIntervalSince(lastDate))
-            } else {
-                shouldBlock = false
-                reason = ""
-            }
-        }
-
-        guard shouldBlock else { return }
-
+              app.bundleIdentifier == musicBundleID else { return }
         let pid = app.processIdentifier
-        if !app.isTerminated {
-            _ = app.forceTerminate()
+        if launchDecisions[pid] == nil {
+            let reason: String?
+            switch mode {
+            case .off: return
+            case .always: reason = "always-block"
+            case .bluetooth(let window):
+                reason = policy.reason(at: ProcessInfo.processInfo.systemUptime, window: window)
+            }
+            launchDecisions[pid] = reason ?? ""
+            log("[music-guard] Music launch (pid \(pid)): \(reason.map { "block (\($0))" } ?? "allow (no preceding Bluetooth activity window)")")
         }
-
-        lock.lock()
-        let isNewTermination = (pid != lastTerminatedPID)
-        if isNewTermination {
-            lastTerminatedPID = pid
-        }
-        lock.unlock()
-
-        if isNewTermination {
-            log("[music-guard] Terminated Music.app (pid \(pid)) (\(reason))")
+        guard let reason = launchDecisions[pid], !reason.isEmpty,
+              !terminatedPIDs.contains(pid), !app.isTerminated else { return }
+        if app.forceTerminate() {
+            terminatedPIDs.insert(pid)
+            log("[music-guard] Termination requested for Music.app (pid \(pid)) (\(reason))")
+        } else {
+            log("[music-guard] Failed to request Music termination (pid \(pid))")
         }
     }
 }
@@ -281,7 +261,11 @@ final class OutputGuard {
     private let blockedPatterns: [String]
     private let preferredFallback: String?
     private let musicBlockMode: MusicBlockMode
-    private let queue = DispatchQueue(label: "com.herald.bt-mic-guard.queue")
+    // Serialize audio state and workspace launch decisions on the main queue.
+    private let queue = DispatchQueue.main
+    private var bluetoothStates: [AudioDeviceID: BluetoothAudioState] = [:]
+    private var bluetoothListeners: [AudioDeviceID: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)]] = [:]
+    private var previousDefaultOutput = AudioDeviceID(kAudioObjectUnknown)
     private var lastValidOutputID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
     private var knownBluetoothDevices: Set<AudioDeviceID> = []
     private lazy var musicGuard = MusicGuard(mode: musicBlockMode) { [weak self] message in
@@ -300,15 +284,14 @@ final class OutputGuard {
     }
 
     func start(once: Bool = false) {
-        queue.sync {
-            initializeLastValidOutput()
-            knownBluetoothDevices = AudioHelper.bluetoothDevices()
-            enforceOutputIfNeeded(trigger: "startup")
-        }
+        initializeLastValidOutput()
+        enforceOutputIfNeeded(trigger: "startup")
+        previousDefaultOutput = AudioHelper.defaultOutputDevice()
 
         if once { return }
 
         registerListener(for: kAudioHardwarePropertyDefaultOutputDevice, label: "default-output") { [weak self] in
+            self?.handleDefaultOutputChanged()
             self?.enforceOutputIfNeeded(trigger: "default-output")
         }
         registerListener(for: kAudioHardwarePropertyDefaultSystemOutputDevice, label: "system-output") { [weak self] in
@@ -321,6 +304,7 @@ final class OutputGuard {
         }
 
         musicGuard.start()
+        if case .bluetooth = musicBlockMode { refreshBluetoothDevices(armNewDevices: false) }
 
         log("Watching output changes. Blocked patterns: \(blockedPatterns.joined(separator: ", ")). Music guard: \(musicBlockMode.description)")
         RunLoop.main.run()
@@ -349,13 +333,72 @@ final class OutputGuard {
     }
 
     private func handleDevicesChanged() {
-        let currentBT = AudioHelper.bluetoothDevices()
-        let added = currentBT.subtracting(knownBluetoothDevices)
-        knownBluetoothDevices = currentBT
+        refreshBluetoothDevices(armNewDevices: true)
+    }
 
-        guard !added.isEmpty else { return }
-        let names = added.compactMap { AudioHelper.deviceName($0) }
-        musicGuard.noteBluetoothConnected(deviceNames: names)
+    private func handleDefaultOutputChanged() {
+        let current = AudioHelper.defaultOutputDevice()
+        defer { previousDefaultOutput = current }
+        guard current != previousDefaultOutput, AudioHelper.isBluetoothDevice(current) else { return }
+        musicGuard.noteBluetoothActivity(reason: "default-output -> \(AudioHelper.deviceName(current) ?? "unknown")")
+    }
+
+    private func bluetoothState(_ device: AudioDeviceID) -> BluetoothAudioState {
+        func flag(_ selector: AudioObjectPropertySelector) -> Bool? {
+            var address = AudioObjectPropertyAddress(mSelector: selector,
+                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            var value: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value) == noErr else { return nil }
+            return value != 0
+        }
+        return BluetoothAudioState(alive: flag(kAudioDevicePropertyDeviceIsAlive),
+                                   running: flag(kAudioDevicePropertyDeviceIsRunningSomewhere))
+    }
+
+    private func refreshBluetoothDevices(armNewDevices: Bool) {
+        let current = AudioHelper.bluetoothDevices()
+        for device in knownBluetoothDevices.subtracting(current) {
+            for (var address, block) in bluetoothListeners.removeValue(forKey: device) ?? [] {
+                AudioObjectRemovePropertyListenerBlock(device, &address, queue, block)
+            }
+            bluetoothStates.removeValue(forKey: device)
+            log("[bluetooth-state] device removed (ID \(device))")
+        }
+        for device in current.subtracting(knownBluetoothDevices) {
+            let name = AudioHelper.deviceName(device) ?? "unknown"
+            // Install before taking the baseline so subsequent notifications read current state.
+            for selector in [kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceIsRunningSomewhere] {
+                var address = AudioObjectPropertyAddress(mSelector: selector,
+                    mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+                let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                    self?.handleBluetoothStateChanged(device)
+                }
+                let status = AudioObjectAddPropertyListenerBlock(device, &address, queue, block)
+                if status == noErr {
+                    bluetoothListeners[device, default: []].append((address, block))
+                } else {
+                    log("Warning: Bluetooth state listener failed (\(name), selector \(selector), OSStatus \(status))")
+                }
+            }
+            let state = bluetoothState(device)
+            bluetoothStates[device] = state
+            log("[bluetooth-state] baseline \(name): alive=\(String(describing: state.alive)), running=\(String(describing: state.running))")
+            if armNewDevices { musicGuard.noteBluetoothActivity(reason: "device-added: \(name)") }
+        }
+        knownBluetoothDevices = current
+    }
+
+    private func handleBluetoothStateChanged(_ device: AudioDeviceID) {
+        guard let previous = bluetoothStates[device] else { return }
+        let current = bluetoothState(device)
+        bluetoothStates[device] = current
+        guard previous.alive != current.alive || previous.running != current.running else { return }
+        let name = AudioHelper.deviceName(device) ?? "unknown"
+        log("[bluetooth-state] \(name): alive \(String(describing: previous.alive))->\(String(describing: current.alive)), running \(String(describing: previous.running))->\(String(describing: current.running))")
+        for signal in current.resumeSignals(from: previous) {
+            musicGuard.noteBluetoothActivity(reason: "\(signal.reason): \(name)", isIOResume: signal.isIO)
+        }
     }
 
     private func initializeLastValidOutput() {
@@ -515,7 +558,7 @@ func printHelp() {
                                  Can be specified multiple times. (Default: "DJI Mic Mini")
       -f, --fallback <PATTERN>   Preferred output device name substring to restore to.
           --block-music <MODE>   Block Music.app auto-launch: bluetooth (default), always, or off.
-          --music-window <SEC>   Seconds after Bluetooth audio connect to block Music.app
+          --music-window <SEC>   Seconds after Bluetooth connect or activity to block Music.app
                                  in bluetooth mode. (Default: 10)
       -l, --list                 List all current audio devices and exit.
           --once                 Check and restore once, then exit.

@@ -5,11 +5,16 @@ PLIST_NAME := com.herald.bt-mic-guard.plist
 LAUNCH_AGENTS_DIR := $(HOME)/Library/LaunchAgents
 LOG_DIR := $(HOME)/Library/Logs
 
-.PHONY: build install uninstall install-agent uninstall-agent clean
+.PHONY: test build install uninstall install-agent uninstall-agent clean
 
 build:
 	mkdir -p .build/release
-	swiftc -O Sources/main.swift -framework AppKit -framework CoreAudio -framework Foundation -o .build/release/$(TARGET)
+	swiftc -O Sources/*.swift -framework AppKit -framework CoreAudio -framework Foundation -o .build/release/$(TARGET)
+
+test:
+	mkdir -p .build/tests
+	swiftc Sources/MusicPolicy.swift Tests/main.swift -o .build/tests/music-policy-tests
+	.build/tests/music-policy-tests
 
 install: build
 	mkdir -p $(BINDIR)
