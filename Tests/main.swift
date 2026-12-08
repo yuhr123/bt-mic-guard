@@ -33,3 +33,31 @@ let unknown = BluetoothAudioState(alive: nil, running: nil)
 expect(active.resumeSignals(from: unknown).isEmpty, "Failed property reads must not imply a recovery")
 expect(unknown.resumeSignals(from: active).isEmpty, "Property read failures must not arm")
 print("Passed \(checks) policy/state checks")
+
+func requestRecord(message: String, timestamp: String = "2026-12-08 17:08:52.142921+0800",
+                   process: String = "/system/mediaremoted") -> Data {
+    try! JSONSerialization.data(withJSONObject: ["eventMessage": message, "timestamp": timestamp,
+                                               "processImagePath": process])
+}
+let requestMessage = "Destination app com.apple.Music not available for command <command = Play, SenderBundleIdentifier = <com.apple.bluetoothd>>, and command requested a launch."
+let request = BluetoothLaunchRequest.parse(requestRecord(message: requestMessage))
+expect(request != nil, "Unified log timestamp and launch request must parse")
+if let request {
+    expect(request.matches(launchDate: request.date), "Command immediately preceding launch should match")
+    expect(request.matches(launchDate: request.date.addingTimeInterval(2)), "Delayed launch should match")
+    expect(!request.matches(launchDate: request.date.addingTimeInterval(-0.01)), "A later Play must not kill an earlier manual launch")
+    expect(!request.matches(launchDate: request.date.addingTimeInterval(3.01)), "An old Play must not kill a new manual launch")
+}
+expect(BluetoothLaunchRequest.parse(requestRecord(message: requestMessage.replacingOccurrences(of: "com.apple.bluetoothd", with: "com.example.player"))) == nil, "Other senders must not trigger")
+expect(BluetoothLaunchRequest.parse(requestRecord(message: requestMessage.replacingOccurrences(of: "com.apple.Music", with: "com.example.player"))) == nil, "Other destinations must not trigger")
+expect(BluetoothLaunchRequest.parse(requestRecord(message: requestMessage.replacingOccurrences(of: "Play,", with: "Pause,"))) == nil, "Pause must not trigger")
+expect(BluetoothLaunchRequest.parse(requestRecord(message: requestMessage, timestamp: "invalid")) == nil, "Missing causality timestamp must fail closed")
+expect(BluetoothLaunchRequest.parse(requestRecord(message: requestMessage, process: "/other/process")) == nil, "Wrong process must not trigger")
+expect(BluetoothLaunchRequest.parse(Data("Filtering the log data".utf8)) == nil, "Stream headers must be ignored")
+print("Passed \(checks) total checks")
+if CommandLine.arguments.contains("--replay") {
+    let input = FileHandle.standardInput.readDataToEndOfFile()
+    let count = input.split(separator: 10).filter { BluetoothLaunchRequest.parse(Data($0)) != nil }.count
+    expect(count > 0, "Actual incident log should be recognized")
+    print("Recognized \(count) actual incident launch request(s)")
+}

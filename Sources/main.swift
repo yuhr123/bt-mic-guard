@@ -193,6 +193,11 @@ final class MusicGuard {
     private var launchDecisions: [pid_t: String] = [:]
     private var terminatedPIDs: Set<pid_t> = []
     private var observers: [NSObjectProtocol] = []
+    private var recentBluetoothRequest: BluetoothLaunchRequest?
+    private var pendingLaunches: [pid_t: (app: NSRunningApplication, date: Date)] = [:]
+    private lazy var launchMonitor = BluetoothLaunchMonitor(onRequest: { [weak self] request in
+        self?.handleBluetoothLaunchRequest(request)
+    }, log: log)
     private let log: (String) -> Void
 
     init(mode: MusicBlockMode, log: @escaping (String) -> Void) {
@@ -202,6 +207,7 @@ final class MusicGuard {
 
     func start() {
         guard mode != .off else { return }
+        if case .bluetooth = mode { launchMonitor.start() }
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willLaunchApplicationNotification, NSWorkspace.didLaunchApplicationNotification] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
@@ -212,6 +218,7 @@ final class MusicGuard {
                                             object: nil, queue: .main) { [weak self] notification in
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.bundleIdentifier == self?.musicBundleID else { return }
+            self?.pendingLaunches.removeValue(forKey: app.processIdentifier)
             self?.launchDecisions.removeValue(forKey: app.processIdentifier)
             self?.terminatedPIDs.remove(app.processIdentifier)
         })
@@ -239,11 +246,42 @@ final class MusicGuard {
             case .off: return
             case .always: reason = "always-block"
             case .bluetooth(let window):
-                reason = policy.reason(at: ProcessInfo.processInfo.systemUptime, window: window)
+                let date = app.launchDate ?? Date()
+                reason = recentBluetoothRequest?.matches(launchDate: date) == true
+                    ? "Bluetooth Play requested Music launch"
+                    : policy.reason(at: ProcessInfo.processInfo.systemUptime, window: window)
+                if reason == nil {
+                    pendingLaunches[pid] = (app, date)
+                    // Unified log delivery may follow willLaunch/didLaunch. Only explicit
+                    // source evidence may change this decision; later I/O cannot.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                        guard let self, self.pendingLaunches.removeValue(forKey: pid) != nil else { return }
+                        self.log("[music-guard] Music launch (pid \(pid)): allow (no state window or correlated Bluetooth launch request)")
+                    }
+                }
             }
             launchDecisions[pid] = reason ?? ""
-            log("[music-guard] Music launch (pid \(pid)): \(reason.map { "block (\($0))" } ?? "allow (no preceding Bluetooth activity window)")")
+            if let reason { log("[music-guard] Music launch (pid \(pid)): block (\(reason))") }
+            else { log("[music-guard] Music launch (pid \(pid)): awaiting source evidence (3s)") }
         }
+        terminateIfBlocked(app)
+    }
+
+    private func handleBluetoothLaunchRequest(_ request: BluetoothLaunchRequest) {
+        // Ignore stale or replayed log records; timestamps, not delivery order, establish causality.
+        guard abs(Date().timeIntervalSince(request.date)) <= 5 else { return }
+        recentBluetoothRequest = request
+        log("[bluetooth-launch] Bluetooth Play requested Music launch")
+        let matches = pendingLaunches.filter { request.matches(launchDate: $0.value.date) }
+        for (pid, pending) in matches {
+            pendingLaunches.removeValue(forKey: pid)
+            launchDecisions[pid] = "Bluetooth Play requested Music launch (correlated log)"
+            terminateIfBlocked(pending.app)
+        }
+    }
+
+    private func terminateIfBlocked(_ app: NSRunningApplication) {
+        let pid = app.processIdentifier
         guard let reason = launchDecisions[pid], !reason.isEmpty,
               !terminatedPIDs.contains(pid), !app.isTerminated else { return }
         if app.forceTerminate() {
@@ -591,6 +629,8 @@ if config.listOnly {
     printDevices()
     exit(0)
 }
+
+atexit { BluetoothLaunchMonitor.shutdown() }
 
 signal(SIGINT) { _ in exit(0) }
 signal(SIGTERM) { _ in exit(0) }

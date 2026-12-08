@@ -13,7 +13,7 @@ build:
 
 test:
 	mkdir -p .build/tests
-	swiftc Sources/MusicPolicy.swift Tests/main.swift -o .build/tests/music-policy-tests
+	swiftc Sources/MusicPolicy.swift Sources/BluetoothLaunchMonitor.swift Tests/main.swift -o .build/tests/music-policy-tests
 	.build/tests/music-policy-tests
 
 install: build
